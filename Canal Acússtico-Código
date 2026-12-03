@@ -1,0 +1,541 @@
+import time
+import numpy as np
+import matplotlib.pyplot as plt
+from scipy.optimize import minimize_scalar
+
+t0 = time.time()
+rng = np.random.default_rng(202)
+
+# ==============================================================================
+# ESCENARIO 2: CANAL ACÚSTICO SUBMARINO (UWA)
+# ==============================================================================
+MCS_TABLE = [
+    (0,  "QPSK",   2, 120/1024, 0.23, 1024, -6.5, 0.8),
+    (2,  "QPSK",   2, 193/1024, 0.38, 1024, -4.2, 0.9),
+    (5,  "QPSK",   2, 379/1024, 0.74, 1024, -1.0, 1.1),
+    (8,  "16-QAM", 4, 602/1024, 1.18, 1024,  2.1, 1.4),
+    (11, "16-QAM", 4, 378/1024, 1.48, 2048,  4.3, 1.6),
+    (14, "16-QAM", 4, 553/1024, 2.16, 2048,  7.2, 1.9),
+    (16, "16-QAM", 4, 658/1024, 2.57, 2048,  8.9, 2.1),
+    (19, "64-QAM", 6, 517/1024, 3.03, 4096, 11.0, 2.4),
+    (23, "64-QAM", 6, 719/1024, 4.21, 4096, 15.2, 2.8),
+]
+
+SNR_DB_GRID = np.arange(-5, 26, 1)
+BLER_TARGET = 0.10
+ALPHA_PILOT = 0.05
+
+# Parámetros exactos del Escenario 2 (UWA)
+UWA_CFG = {
+    "bw_hz": 12e3,             # Rango 5 kHz a 24 kHz
+    "delta_f_hz": 25.0,        # Rango 15.625 Hz a 31.25 Hz -> Tu = 40 ms
+    "n_sc": 480,               # Rango 256 a 512 subportadoras
+    "t_cp_s": 35.0e-3,         # Rango 20 ms a 50 ms -> eta_cp = 40 / (40 + 35) = 0.5333 (en 0.4 - 0.6)
+    "fc_hz": 24e3,             # Portadora acústica (24 kHz)
+    "c_sound_ms": 1500.0,      # Velocidad del sonido (1500 m/s)
+    "v_rel_ms": 2.5,           # Velocidad relativa plataforma/corriente (m/s)
+    "dist_km": 3.0,            # L = 3 km -> T_prop = L/c = 2 s
+    "k_spread": 1.5,           # Dispersión geométrica práctica
+    "s_shipping": 0.5,         # Actividad naviera (0 a 1)
+    "w_wind_ms": 6.0,          # Velocidad viento superficie (m/s)
+    "tau_fb_norm": 0.65,       # Retardo normalizado tau_fb / Tc elevado por T_prop = 2 s + retorno
+    "nu_backoff": 1.20,
+    "doppler_comp_eff": 0.92,  # Eficiencia de compensación Doppler por resampling (92%, residual 8%)
+    "sl_ref_db": 175.0,        # Nivel de fuente de referencia (dB re 1 uPa @ 1 m)
+}
+
+# Perfiles multitrayecto UWA con dispersión hasta tau_max = 18 ms y 28 ms (dentro de 15 - 30 ms)
+UWA_PROFILES = {
+    "UWA-Shallow": {
+        "delays_s": np.array([0.0, 4.5e-3, 11.0e-3, 19.5e-3, 28.0e-3]),
+        "powers_lin": np.array([0.42, 0.25, 0.16, 0.10, 0.07]),
+        "rician_k_lin": 1.8,
+    },
+    "UWA-Deep": {
+        "delays_s": np.array([0.0, 3.0e-3, 7.5e-3, 13.0e-3, 18.0e-3]),
+        "powers_lin": np.array([0.50, 0.22, 0.13, 0.09, 0.06]),
+        "rician_k_lin": 3.2,
+    },
+}
+
+def thorp_absorption_db_per_km(freq_khz: np.ndarray) -> np.ndarray:
+    f2 = np.maximum(freq_khz, 1e-3) ** 2
+    return (
+        0.11 * f2 / (1.0 + f2)
+        + 44.0 * f2 / (4100.0 + f2)
+        + 2.75e-4 * f2
+        + 0.003
+    )
+
+def colored_noise_psd_db_re_upa_hz(freq_khz: np.ndarray, s_ship: float = 0.5, w_wind: float = 6.0) -> np.ndarray:
+    f = np.maximum(freq_khz, 1e-3)
+    n_turb_db = 17.0 - 30.0 * np.log10(f)
+    n_ship_db = 40.0 + 20.0 * (s_ship - 0.5) + 26.0 * np.log10(f) - 60.0 * np.log10(f + 0.03)
+    n_wave_db = 50.0 + 7.5 * (w_wind ** 0.5) + 20.0 * np.log10(f) - 40.0 * np.log10(f + 0.4)
+    n_therm_db = -15.0 + 20.0 * np.log10(f)
+    psd_lin = (
+        10.0 ** (n_turb_db / 10.0)
+        + 10.0 ** (n_ship_db / 10.0)
+        + 10.0 ** (n_wave_db / 10.0)
+        + 10.0 ** (n_therm_db / 10.0)
+    )
+    return 10.0 * np.log10(np.maximum(psd_lin, 1e-12))
+
+def bler_curve_db(snr_db: np.ndarray, snr_thresh_db: float, slope: float = 1.35) -> np.ndarray:
+    offset_10pct = np.log(1.0 / BLER_TARGET - 1.0) / slope
+    x = slope * ((snr_db - snr_thresh_db) - offset_10pct)
+    return 1.0 / (1.0 + np.exp(np.clip(-x, -40.0, 40.0)))
+
+def eesm_snr_db_matrix(snr_lin_mat: np.ndarray, beta_lin: float) -> np.ndarray:
+    beta_safe = max(float(beta_lin), 1e-3)
+    clipped = np.clip(snr_lin_mat / beta_safe, -50.0, 50.0)
+    mean_exp = np.mean(np.exp(-clipped), axis=-1)
+    gamma_eff_lin = -beta_safe * np.log(np.maximum(mean_exp, 1e-300))
+    return 10.0 * np.log10(np.maximum(gamma_eff_lin, 1e-12))
+
+def simulate_uwa_full(profile_name: str, cfg: dict, n_mc: int = 120):
+    prof = UWA_PROFILES[profile_name]
+    t_u = 1.0 / cfg["delta_f_hz"]
+    eta_cp = t_u / (t_u + cfg["t_cp_s"])
+    t_prop_s = (cfg["dist_km"] * 1e3) / cfg["c_sound_ms"]
+
+    # Factor Doppler / resampling acústico (a = v / c)
+    a_resamp = cfg["v_rel_ms"] / cfg["c_sound_ms"]
+    fd_max = a_resamp * cfg["fc_hz"]
+    tau_norm = cfg["tau_fb_norm"]
+    nu = cfg["nu_backoff"]
+
+    sc_offsets = (np.arange(cfg["n_sc"]) - cfg["n_sc"] / 2.0) * cfg["delta_f_hz"]
+    freqs_hz = cfg["fc_hz"] + sc_offsets
+    freqs_khz = freqs_hz / 1e3
+
+    # Doppler bruto, compensado y Doppler residual tras resampling
+    doppler_raw_hz = a_resamp * freqs_hz
+    doppler_comp_hz = cfg["doppler_comp_eff"] * doppler_raw_hz
+    doppler_res_hz = doppler_raw_hz - doppler_comp_hz
+    # Penalización ICI (interferencia entre portadoras) por Doppler residual
+    ici_pen_db = 10.0 * np.log10(1.0 + (np.pi * doppler_res_hz * t_u) ** 2 / 3.0)
+
+    # Pérdidas de Thorp y ruido coloreado
+    alpha_thorp_db_km = thorp_absorption_db_per_km(freqs_khz)
+    thorp_loss_db = alpha_thorp_db_km * cfg["dist_km"]
+    noise_psd_db = colored_noise_psd_db_re_upa_hz(
+        freqs_khz, s_ship=cfg["s_shipping"], w_wind=cfg["w_wind_ms"]
+    )
+    noise_rel_db = noise_psd_db - np.mean(noise_psd_db)
+    thorp_rel_db = -(alpha_thorp_db_km - np.mean(alpha_thorp_db_km)) * cfg["dist_km"]
+
+    # Canal multitrayecto UWA (tau_max hasta 28 ms <= Tcp = 35 ms)
+    delays = prof["delays_s"]
+    powers = prof["powers_lin"] / np.sum(prof["powers_lin"])
+    k_ric = prof["rician_k_lin"]
+
+    los_amp = np.sqrt(k_ric / (k_ric + 1.0))
+    scat_amp = np.sqrt(1.0 / (k_ric + 1.0))
+
+    scat_gains = scat_amp * np.sqrt(powers)[None, :, None] * (
+        rng.standard_normal((n_mc, len(delays), 1)) + 1j * rng.standard_normal((n_mc, len(delays), 1))
+    ) / np.sqrt(2.0)
+
+    los_vec = np.zeros((1, len(delays), 1), dtype=complex)
+    los_vec[0, 0, 0] = los_amp
+
+    dop_res_fc = np.mean(doppler_res_hz)
+    dop_phase = np.exp(1j * 2 * np.pi * dop_res_fc * delays)[None, :, None]
+    steer = np.exp(-1j * 2 * np.pi * delays[None, :, None] * freqs_hz[None, None, :])
+    h_f = np.sum((los_vec + scat_gains) * dop_phase * steer, axis=1)
+
+    mp_gain_db = 10.0 * np.log10(np.maximum(np.abs(h_f) ** 2, 1e-4))
+    ch_gain_db = mp_gain_db + thorp_rel_db[None, :] - noise_rel_db[None, :] - ici_pen_db[None, :]
+
+    snr_sc_db = SNR_DB_GRID[:, None, None] + ch_gain_db[None, :, :]
+    snr_sc_lin = 10.0 ** (snr_sc_db / 10.0)
+
+    beta_map = {}
+    for mcs in MCS_TABLE:
+        mcs_idx, _, _, _, _, _, snr_th, _ = mcs
+        target_bler = bler_curve_db(SNR_DB_GRID, snr_th)
+
+        def loss_fn(b):
+            g_eff = eesm_snr_db_matrix(snr_sc_lin, b)
+            pred = np.mean(bler_curve_db(g_eff, snr_th), axis=1)
+            return float(np.sum((pred - target_bler) ** 2))
+
+        opt = minimize_scalar(loss_fn, bounds=(0.5, 12.0), method="bounded")
+        beta_map[mcs_idx] = float(opt.x)
+
+    beta_ref = beta_map[MCS_TABLE[5][0]]
+    g_eff_mat = eesm_snr_db_matrix(snr_sc_lin, beta_ref)
+
+    snr_th_arr = np.array([m[6] for m in MCS_TABLE])
+    kappa_arr = np.array([m[7] for m in MCS_TABLE])
+    bo_arr = kappa_arr * (max(tau_norm, 0.0) ** nu)
+    thresh_eff_arr = snr_th_arr + bo_arr
+
+    mcs_indices_arr = np.array([m[0] for m in MCS_TABLE])
+    se_bruta_arr = np.array([m[4] for m in MCS_TABLE])
+    qm_arr = np.array([m[2] for m in MCS_TABLE])
+    rate_arr = np.array([m[3] for m in MCS_TABLE])
+
+    cond = g_eff_mat[:, :, None] >= thresh_eff_arr[None, None, :]
+    sel_pos = np.where(np.any(cond, axis=2), cond.shape[2] - 1 - np.argmax(cond[:, :, ::-1], axis=2), 0)
+
+    sel_mcs_idx = mcs_indices_arr[sel_pos]
+    sel_se_bruta = se_bruta_arr[sel_pos]
+    sel_qm = qm_arr[sel_pos]
+    sel_rate = rate_arr[sel_pos]
+    sel_th_base = snr_th_arr[sel_pos]
+    sel_th_eff = thresh_eff_arr[sel_pos]
+
+    bler_mat = bler_curve_db(g_eff_mat, sel_th_base)
+    ber_mat = np.clip(bler_mat / (2.0 * sel_qm + 4.0), 1e-6, 0.5)
+    se_mat = sel_se_bruta * (1.0 - bler_mat) * eta_cp * (1.0 - ALPHA_PILOT)
+    tp_kbps_mat = (se_mat * cfg["bw_hz"]) / 1e3
+
+    bler_q = bler_curve_db(g_eff_mat, MCS_TABLE[2][6])
+    se_q = MCS_TABLE[2][4] * (1.0 - bler_q) * eta_cp * (1.0 - ALPHA_PILOT)
+
+    bler_16 = bler_curve_db(g_eff_mat, MCS_TABLE[5][6])
+    se_16 = MCS_TABLE[5][4] * (1.0 - bler_16) * eta_cp * (1.0 - ALPHA_PILOT)
+
+    ch_est_err_db = -6.5 - 0.35 * SNR_DB_GRID + np.mean(ici_pen_db)
+    csi_staleness_pen_db = np.mean(kappa_arr) * (max(tau_norm, 0.0) ** nu)
+
+    d_grid_km = np.linspace(0.5, 5.0, 40)
+    alpha_fc = float(thorp_absorption_db_per_km(np.array([cfg["fc_hz"] / 1e3]))[0])
+    tl_total_db = cfg["k_spread"] * 10.0 * np.log10(d_grid_km * 1e3) + alpha_fc * d_grid_km
+    tl_thorp_db = alpha_fc * d_grid_km
+
+    # Evaluación frente a distancia — SNR de referencia del enlace UWA
+    noise_psd_fc_db = float(
+        colored_noise_psd_db_re_upa_hz(
+            np.array([cfg["fc_hz"] / 1e3]),
+            s_ship=cfg["s_shipping"],
+            w_wind=cfg["w_wind_ms"],
+        )[0]
+    )
+    nl_band_db = noise_psd_fc_db + 10.0 * np.log10(cfg["bw_hz"])
+    snr_dist_ref_db = cfg["sl_ref_db"] - tl_total_db - nl_band_db
+
+    return {
+        "t_u_ms": t_u * 1e3,
+        "t_cp_ms": cfg["t_cp_s"] * 1e3,
+        "eta_cp": eta_cp,
+        "t_prop_s": t_prop_s,
+        "fd_max_hz": fd_max,
+        "fd_res_mean_hz": dop_res_fc,
+        "a_resamp": a_resamp,
+        "beta_map": beta_map,
+        "freqs_khz": freqs_khz,
+        "ch_gain_db_mean": np.mean(ch_gain_db, axis=0),
+        "mp_gain_db_mean": np.mean(mp_gain_db, axis=0),
+        "thorp_loss_db": thorp_loss_db,
+        "noise_psd_db": noise_psd_db,
+        "d_grid_km": d_grid_km,
+        "tl_total_db": tl_total_db,
+        "tl_thorp_db": tl_thorp_db,
+        "snr_dist_ref_db": snr_dist_ref_db,
+        "doppler_raw_hz": doppler_raw_hz,
+        "doppler_comp_hz": doppler_comp_hz,
+        "doppler_res_hz": doppler_res_hz,
+        "ici_pen_db": ici_pen_db,
+        "ch_est_err_db": ch_est_err_db,
+        "csi_staleness_pen_db": csi_staleness_pen_db,
+        "qm_selected": np.mean(sel_qm, axis=1),
+        "rate_selected": np.mean(sel_rate, axis=1),
+        "snr_eff_db": np.mean(g_eff_mat, axis=1),
+        "thresh_base_db": np.mean(sel_th_base, axis=1),
+        "thresh_eff_db": np.mean(sel_th_eff, axis=1),
+        "bler_amc": np.mean(bler_mat, axis=1),
+        "ber_amc": np.mean(ber_mat, axis=1),
+        "se_amc": np.mean(se_mat, axis=1),
+        "tp_amc_kbps": np.mean(tp_kbps_mat, axis=1),
+        "se_qpsk": np.mean(se_q, axis=1),
+        "tp_qpsk_kbps": np.mean((se_q * cfg["bw_hz"]) / 1e3, axis=1),
+        "se_16qam": np.mean(se_16, axis=1),
+        "tp_16qam_kbps": np.mean((se_16 * cfg["bw_hz"]) / 1e3, axis=1),
+        "mcs_selected": np.mean(sel_mcs_idx, axis=1),
+    }
+
+res_s = simulate_uwa_full("UWA-Shallow", UWA_CFG)
+res_d = simulate_uwa_full("UWA-Deep", UWA_CFG)
+
+# ==============================================================================
+# TABLA NUMÉRICA EN CONSOLA PARA RELLENAR TABLA EN WORD (ESCENARIO 2 - UWA)
+# ==============================================================================
+print(
+    f"\nCompletado en {time.time() - t0:.2f} s | Tu={res_s['t_u_ms']:.1f} ms | Tcp={res_s['t_cp_ms']:.1f} ms | "
+    f"eta_cp={res_s['eta_cp']:.4f} | T_prop={res_s['t_prop_s']:.2f} s | "
+    f"fD_bruto={res_s['fd_max_hz']:.2f} Hz | fD_res={res_s['fd_res_mean_hz']:.2f} Hz\n"
+)
+print(
+    "SNR_nom(dB) | SNR_eff_S(dB) | SNR_eff_D(dB) | MCS_prom_S | BLER_S | BER_S   | "
+    "SE_neta_S(b/s/Hz) | TP_S(kbps) | SE_neta_D(b/s/Hz) | TP_D(kbps)"
+)
+print("-" * 138)
+for i, snr_val in enumerate(SNR_DB_GRID):
+    print(
+        f"{snr_val:+11d} | {res_s['snr_eff_db'][i]:+13.2f} | {res_d['snr_eff_db'][i]:+13.2f} | "
+        f"{res_s['mcs_selected'][i]:10.2f} | {res_s['bler_amc'][i]:6.4f} | {res_s['ber_amc'][i]:7.5f} | "
+        f"{res_s['se_amc'][i]:17.3f} | {res_s['tp_amc_kbps'][i]:10.2f} | "
+        f"{res_d['se_amc'][i]:17.3f} | {res_d['tp_amc_kbps'][i]:10.2f}"
+    )
+
+print("\nFactores beta_m calibrados (UWA):")
+for m in MCS_TABLE:
+    idx = m[0]
+    print(
+        f"  MCS {idx:2d} ({m[1]:6s}): beta_UWA-Shallow = {res_s['beta_map'][idx]:.3f} | "
+        f"beta_UWA-Deep = {res_d['beta_map'][idx]:.3f} | kappa = {m[7]:.1f} dB"
+    )
+
+# ==============================================================================
+# GRÁFICAS DE MÉTRICAS, DISTANCIA, REGLAS AMC Y BLOQUES UWA (19 GRÁFICAS)
+# ==============================================================================
+
+# Gráfica 1: Tasa de error de bits (BER)
+plt.figure(figsize=(7.5, 4.2))
+plt.semilogy(SNR_DB_GRID, res_s["ber_amc"], "o-", lw=1.8, label="BER AMC (UWA-Shallow)")
+plt.semilogy(SNR_DB_GRID, res_d["ber_amc"], "s--", lw=1.6, label="BER AMC (UWA-Deep)")
+plt.title("Gráfica 1. Tasa de error de bits (BER) — Escenario 2 (UWA)")
+plt.xlabel("SNR nominal (dB)")
+plt.ylabel("BER")
+plt.ylim(1e-5, 1e-1)
+plt.grid(True, which="both", alpha=0.35)
+plt.legend()
+plt.tight_layout()
+plt.show()
+
+# Gráfica 2: Throughput útil efectivo (kbps)
+plt.figure(figsize=(7.5, 4.2))
+plt.plot(SNR_DB_GRID, res_s["tp_amc_kbps"], "o-", lw=2, label="AMC (UWA-Shallow)")
+plt.plot(SNR_DB_GRID, res_d["tp_amc_kbps"], "s-", lw=1.7, label="AMC (UWA-Deep)")
+plt.plot(SNR_DB_GRID, res_s["tp_16qam_kbps"], "--", label="16-QAM fijo (MCS 14)")
+plt.plot(SNR_DB_GRID, res_s["tp_qpsk_kbps"], ":", label="QPSK fijo (MCS 5)")
+plt.title("Gráfica 2. Throughput útil efectivo — Escenario 2 (UWA)")
+plt.xlabel("SNR nominal (dB)")
+plt.ylabel("Throughput útil (kbps)")
+plt.grid(True, alpha=0.35)
+plt.legend()
+plt.tight_layout()
+plt.show()
+
+# Gráfica 3: Eficiencia espectral neta (penalizada por Tcp largo -> eta_cp = 0.533)
+plt.figure(figsize=(7.5, 4.2))
+plt.plot(SNR_DB_GRID, res_s["se_amc"], "o-", lw=2, label="AMC (UWA-Shallow)")
+plt.plot(SNR_DB_GRID, res_d["se_amc"], "s-", lw=1.7, label="AMC (UWA-Deep)")
+plt.plot(SNR_DB_GRID, res_s["se_16qam"], "--", label="16-QAM fijo (MCS 14)")
+plt.plot(SNR_DB_GRID, res_s["se_qpsk"], ":", label="QPSK fijo (MCS 5)")
+plt.title("Gráfica 3. Eficiencia espectral neta (eta_cp = 0,533) — Escenario 2 (UWA)")
+plt.xlabel("SNR nominal (dB)")
+plt.ylabel("Eficiencia espectral neta (bit/s/Hz)")
+plt.grid(True, alpha=0.35)
+plt.legend()
+plt.tight_layout()
+plt.show()
+
+# Gráfica 4: Tasa de error de bloque (BLER)
+plt.figure(figsize=(7.5, 4.2))
+plt.semilogy(SNR_DB_GRID, res_s["bler_amc"], "o-", lw=2, label="BLER AMC (UWA-Shallow)")
+plt.semilogy(SNR_DB_GRID, res_d["bler_amc"], "s-", lw=1.6, label="BLER AMC (UWA-Deep)")
+plt.axhline(BLER_TARGET, color="r", linestyle=":", lw=1.5, label="BLER objetivo (10%)")
+plt.title("Gráfica 4. Tasa de error de bloque (BLER) — Escenario 2 (UWA)")
+plt.xlabel("SNR nominal (dB)")
+plt.ylabel("BLER")
+plt.ylim(1e-4, 1.0)
+plt.grid(True, which="both", alpha=0.35)
+plt.legend()
+plt.tight_layout()
+plt.show()
+
+# Gráfica 5: Barrido de SNR nominal de referencia
+plt.figure(figsize=(7.5, 4.2))
+plt.plot(SNR_DB_GRID, SNR_DB_GRID, "o-", lw=2, color="tab:purple", label="SNR nominal de referencia (dB)")
+plt.title("Gráfica 5. Barrido de Relación señal-ruido (SNR) — Escenario 2 (UWA)")
+plt.xlabel("SNR nominal (dB)")
+plt.ylabel("SNR (dB)")
+plt.grid(True, alpha=0.35)
+plt.legend()
+plt.tight_layout()
+plt.show()
+
+# Gráfica 6: Pérdidas de propagación submarina (Thorp + dispersión) hasta L = 3 km (T_prop = 2 s)
+plt.figure(figsize=(7.5, 4.2))
+plt.plot(res_s["d_grid_km"], res_s["tl_total_db"], "o-", markevery=5, lw=1.8, label="Pérdida total (Thorp + dispersión)")
+plt.plot(res_s["d_grid_km"], res_s["tl_thorp_db"], "s--", markevery=5, lw=1.6, label="Absorción de Thorp acumulada")
+plt.axvline(UWA_CFG["dist_km"], color="r", linestyle=":", label="Enlace L = 3 km (T_prop = 2,0 s)")
+plt.title("Gráfica 6. Pérdidas acústicas (Thorp) frente a distancia — Escenario 2 (UWA)")
+plt.xlabel("Distancia de enlace (km)")
+plt.ylabel("Pérdidas de propagación (dB)")
+plt.grid(True, alpha=0.35)
+plt.legend()
+plt.tight_layout()
+plt.show()
+
+# Gráfica 7: Evaluación frente a distancia — Referencia de enlace UWA
+plt.figure(figsize=(7.5, 4.2))
+plt.plot(res_s["d_grid_km"], res_s["snr_dist_ref_db"], "o-", markevery=5, lw=1.8, color="teal", label="SNR de referencia frente a distancia (dB)")
+plt.axvline(UWA_CFG["dist_km"], color="r", linestyle="--", label="Distancia nominal L = 3 km (T_prop = 2,0 s)")
+plt.axhline(0.0, color="gray", linestyle=":", lw=1.2, label="Referencia 0 dB")
+plt.title("Gráfica 7. Evaluación frente a distancia — Referencia de enlace UWA")
+plt.xlabel("Distancia de enlace (km)")
+plt.ylabel("SNR de referencia (dB)")
+plt.grid(True, alpha=0.35)
+plt.legend()
+plt.tight_layout()
+plt.show()
+
+# Gráfica 8: Criterio de conmutación AMC mediante SNR efectiva (EESM)
+plt.figure(figsize=(7.5, 4.2))
+plt.plot(SNR_DB_GRID, res_s["snr_eff_db"], "o-", lw=2, label="SNR efectiva EESM (UWA-Shallow)")
+plt.plot(SNR_DB_GRID, res_d["snr_eff_db"], "s-", lw=1.7, label="SNR efectiva EESM (UWA-Deep)")
+plt.plot(SNR_DB_GRID, SNR_DB_GRID, "--", color="gray", label="Referencia 1:1")
+plt.title("Gráfica 8. Criterio de conmutación mediante SNR efectiva (EESM) — UWA")
+plt.xlabel("SNR nominal (dB)")
+plt.ylabel("SNR efectiva (dB)")
+plt.grid(True, alpha=0.35)
+plt.legend()
+plt.tight_layout()
+plt.show()
+
+# Gráfica 9: Calibración de beta_m por índice MCS
+plt.figure(figsize=(7.5, 4.2))
+mcs_labels = [str(m[0]) for m in MCS_TABLE]
+beta_s_vals = [res_s["beta_map"][m[0]] for m in MCS_TABLE]
+beta_d_vals = [res_d["beta_map"][m[0]] for m in MCS_TABLE]
+x_idx = np.arange(len(mcs_labels))
+w_bar = 0.36
+plt.bar(x_idx - w_bar/2, beta_s_vals, width=w_bar, color="tab:blue", label="beta_m calibrado (UWA-Shallow)")
+plt.bar(x_idx + w_bar/2, beta_d_vals, width=w_bar, color="tab:orange", label="beta_m calibrado (UWA-Deep)")
+plt.xticks(x_idx, mcs_labels)
+plt.title("Gráfica 9. Calibración de beta_m por índice MCS — Escenario 2 (UWA)")
+plt.xlabel("Índice MCS")
+plt.ylabel("Factor beta_m (lineal)")
+plt.grid(True, axis="y", alpha=0.35)
+plt.legend()
+plt.tight_layout()
+plt.show()
+
+# Gráfica 10: Regla de margen (back-off) frente a antigüedad de CSI (tau_fb / Tc = 0.65)
+plt.figure(figsize=(7.5, 4.2))
+tau_grid = np.linspace(0.0, 1.0, 50)
+nu_val = UWA_CFG["nu_backoff"]
+for mcs_idx, mod_name, _, _, _, _, _, kappa_db in [MCS_TABLE[0], MCS_TABLE[3], MCS_TABLE[5], MCS_TABLE[8]]:
+    plt.plot(tau_grid, kappa_db * (tau_grid ** nu_val), lw=1.8, label=f"MCS {mcs_idx} ({mod_name})")
+plt.axvline(UWA_CFG["tau_fb_norm"], color="r", linestyle="--", label=f"Escenario 2 (tau_fb/Tc = {UWA_CFG['tau_fb_norm']})")
+plt.title("Gráfica 10. Regla de margen (back-off) frente a antigüedad de CSI — UWA")
+plt.xlabel("Retardo normalizado tau_fb / Tc")
+plt.ylabel("Margen back-off (dB)")
+plt.grid(True, alpha=0.35)
+plt.legend()
+plt.tight_layout()
+plt.show()
+
+# Gráfica 11 (Bloque Transmisor: Codificación LDPC + Modulación OFDM)
+plt.figure(figsize=(7.5, 4.2))
+plt.plot(SNR_DB_GRID, res_s["qm_selected"], "o-", lw=1.8, label="Bits por símbolo Q_m (UWA-Shallow)")
+plt.plot(SNR_DB_GRID, res_s["rate_selected"] * 6.0, "s--", lw=1.6, label="Tasa de código LDPC escalada (UWA-Shallow)")
+plt.title("Gráfica 11. Transmisor UWA: modulación OFDM (Q_m) y codificación LDPC")
+plt.xlabel("SNR nominal (dB)")
+plt.ylabel("Magnitud")
+plt.grid(True, alpha=0.35)
+plt.legend()
+plt.tight_layout()
+plt.show()
+
+# Gráfica 12 (Bloque Selector AMC: elección de MCS m según CSI realimentada)
+plt.figure(figsize=(7.5, 4.2))
+plt.step(SNR_DB_GRID, res_s["mcs_selected"], where="mid", lw=2, label="Índice MCS seleccionado (UWA-Shallow)")
+plt.step(SNR_DB_GRID, res_d["mcs_selected"], where="mid", lw=1.7, linestyle="--", label="Índice MCS seleccionado (UWA-Deep)")
+plt.title("Gráfica 12. Selector AMC UWA: índice MCS elegido según CSI realimentada")
+plt.xlabel("SNR nominal (dB)")
+plt.ylabel("Índice MCS m")
+plt.grid(True, alpha=0.35)
+plt.legend()
+plt.tight_layout()
+plt.show()
+
+# Gráfica 13 (Bloque Canal Submarino UWA - 1/4: Absorción de Thorp a L = 3 km)
+plt.figure(figsize=(7.5, 4.2))
+plt.plot(res_s["freqs_khz"], res_s["thorp_loss_db"], "o-", markevery=40, lw=1.8, label="Pérdida Thorp a L = 3 km (dB)")
+plt.title("Gráfica 13. Canal UWA: absorción acústica de Thorp en banda de subportadoras")
+plt.xlabel("Frecuencia acústica (kHz)")
+plt.ylabel("Pérdida de Thorp (dB)")
+plt.grid(True, alpha=0.35)
+plt.legend()
+plt.tight_layout()
+plt.show()
+
+# Gráfica 14 (Bloque Canal Submarino UWA - 2/4: Ruido coloreado ambiente vs. frecuencia)
+plt.figure(figsize=(7.5, 4.2))
+plt.plot(res_s["freqs_khz"], res_s["noise_psd_db"], "s-", markevery=40, lw=1.8, color="tab:brown", label="PSD ruido coloreado UWA (dB re uPa^2/Hz)")
+plt.title("Gráfica 14. Canal UWA: densidad espectral de ruido coloreado ambiente")
+plt.xlabel("Frecuencia acústica (kHz)")
+plt.ylabel("PSD ruido (dB re uPa^2/Hz)")
+plt.grid(True, alpha=0.35)
+plt.legend()
+plt.tight_layout()
+plt.show()
+
+# Gráfica 15 (Bloque Canal Submarino UWA - 3/4: Dispersión multitrayecto contenida por Tcp = 35 ms)
+plt.figure(figsize=(7.5, 4.2))
+plt.plot(res_s["freqs_khz"], res_s["mp_gain_db_mean"], lw=1.4, label="Ganancia multitrayecto UWA-Shallow (tau_max = 28 ms)")
+plt.plot(res_d["freqs_khz"], res_d["mp_gain_db_mean"], lw=1.3, linestyle="--", label="Ganancia multitrayecto UWA-Deep (tau_max = 18 ms)")
+plt.title("Gráfica 15. Canal UWA: selectividad en frecuencia bajo Tcp = 35 ms")
+plt.xlabel("Frecuencia acústica (kHz)")
+plt.ylabel("Ganancia multitrayecto promedio (dB)")
+plt.grid(True, alpha=0.35)
+plt.legend()
+plt.tight_layout()
+plt.show()
+
+# Gráfica 16 (Bloque Canal Submarino UWA - 4/4: Compensación Doppler por resampling y Doppler residual)
+plt.figure(figsize=(7.5, 4.2))
+plt.plot(res_s["freqs_khz"], res_s["doppler_raw_hz"], "o-", markevery=40, lw=1.8, label="Desplazamiento Doppler bruto fD (Hz)")
+plt.plot(res_s["freqs_khz"], res_s["doppler_comp_hz"], "--", lw=1.7, label="Compensación Doppler por resampling (Hz)")
+plt.plot(res_s["freqs_khz"], res_s["doppler_res_hz"], "s-", markevery=40, lw=1.8, color="crimson", label="Doppler residual tras resampling (Hz)")
+plt.title("Gráfica 16. Canal UWA: compensación Doppler (resampling) y Doppler residual")
+plt.xlabel("Frecuencia acústica (kHz)")
+plt.ylabel("Desplazamiento de frecuencia (Hz)")
+plt.grid(True, alpha=0.35)
+plt.legend()
+plt.tight_layout()
+plt.show()
+
+# Gráfica 17 (Bloque Receptor UWA: estimación de canal y cálculo SNR / EESM)
+plt.figure(figsize=(7.5, 4.2))
+plt.plot(SNR_DB_GRID, res_s["ch_est_err_db"], "o-", lw=1.8, label="Error de estimación de canal UWA (dB)")
+plt.plot(SNR_DB_GRID, res_s["snr_eff_db"] - SNR_DB_GRID, "s--", lw=1.6, label="Diferencia SNR_eff - SNR_nom (dB)")
+plt.title("Gráfica 17. Receptor UWA: estimación de canal y cálculo SNR / EESM")
+plt.xlabel("SNR nominal (dB)")
+plt.ylabel("Nivel / diferencia (dB)")
+plt.grid(True, alpha=0.35)
+plt.legend()
+plt.tight_layout()
+plt.show()
+
+# Gráfica 18 (Bloque Lazo de Realimentación UWA: retardo acústico elevado L = 3 km y stale CSI)
+plt.figure(figsize=(7.5, 4.2))
+tau_uwa_grid = np.linspace(0.0, 1.0, 40)
+stale_uwa_db = 2.1 * (tau_uwa_grid ** UWA_CFG["nu_backoff"])
+plt.plot(tau_uwa_grid, stale_uwa_db, "o-", lw=1.8, color="darkred", label="Impacto stale CSI vs. retardo normalizado")
+plt.axvline(UWA_CFG["tau_fb_norm"], color="blue", linestyle="--", label="Escenario 2: tau_fb/Tc = 0,65 (T_prop = 2 s)")
+plt.title("Gráfica 18. Lazo de realimentación UWA: retardo elevado y stale CSI")
+plt.xlabel("Retardo normalizado tau_fb / Tc")
+plt.ylabel("Impacto de stale CSI (dB)")
+plt.grid(True, alpha=0.35)
+plt.legend()
+plt.tight_layout()
+plt.show()
+
+# Gráfica 19 (Respuesta global del canal UWA: Thorp + ruido coloreado + multitrayecto + ICI residual)
+plt.figure(figsize=(7.5, 4.2))
+plt.plot(res_s["freqs_khz"], res_s["ch_gain_db_mean"], lw=1.4, label="Ganancia global efectiva UWA-Shallow (dB)")
+plt.plot(res_d["freqs_khz"], res_d["ch_gain_db_mean"], lw=1.3, linestyle="--", label="Ganancia global efectiva UWA-Deep (dB)")
+plt.title("Gráfica 19. Respuesta global del canal UWA por subportadora")
+plt.xlabel("Frecuencia acústica (kHz)")
+plt.ylabel("Ganancia relativa de canal (dB)")
+plt.grid(True, alpha=0.35)
+plt.legend()
+plt.tight_layout()
+plt.show()
