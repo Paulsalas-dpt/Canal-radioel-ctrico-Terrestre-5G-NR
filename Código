@@ -1,0 +1,388 @@
+import time
+import numpy as np
+import matplotlib.pyplot as plt
+from scipy.optimize import minimize_scalar
+
+t0 = time.time()
+rng = np.random.default_rng(101)
+
+# ==============================================================================
+# ESCENARIO 1: CANAL RADIOELÉCTRICO TERRESTRE (5G NR)
+# ==============================================================================
+MCS_TABLE = [
+    (0,  "QPSK",   2, 120/1024, 0.23, 1024, -6.5, 0.8),
+    (2,  "QPSK",   2, 193/1024, 0.38, 1024, -4.2, 0.9),
+    (5,  "QPSK",   2, 379/1024, 0.74, 1024, -1.0, 1.1),
+    (8,  "16-QAM", 4, 602/1024, 1.18, 1024,  2.1, 1.4),
+    (11, "16-QAM", 4, 378/1024, 1.48, 2048,  4.3, 1.6),
+    (14, "16-QAM", 4, 553/1024, 2.16, 2048,  7.2, 1.9),
+    (16, "16-QAM", 4, 658/1024, 2.57, 2048,  8.9, 2.1),
+    (19, "64-QAM", 6, 517/1024, 3.03, 4096, 11.0, 2.4),
+    (23, "64-QAM", 6, 719/1024, 4.21, 4096, 15.2, 2.8),
+]
+
+SNR_DB_GRID = np.arange(-5, 26, 1)
+BLER_TARGET = 0.10
+ALPHA_PILOT = 0.05
+
+TERRESTRIAL_CFG = {
+    "bw_hz": 20e6,
+    "delta_f_hz": 15e3,
+    "n_sc": 1272,
+    "n_fft": 2048,
+    "t_cp_s": 4.69e-6,
+    "fc_hz": 2e9,
+    "v_kmh": 120.0,
+    "tau_fb_norm": 0.05,
+    "nu_backoff": 1.20,
+}
+
+TDL_PROFILES = {
+    "TDL-A": {
+        "delays_s": np.array([0.0, 0.08e-6, 0.22e-6, 0.45e-6, 0.85e-6]),
+        "powers_lin": np.array([0.46, 0.24, 0.14, 0.10, 0.06]),
+    },
+    "TDL-C": {
+        "delays_s": np.array([0.0, 0.15e-6, 0.38e-6, 0.72e-6, 1.00e-6]),
+        "powers_lin": np.array([0.36, 0.25, 0.18, 0.12, 0.09]),
+    },
+}
+
+def bler_curve_db(snr_db: np.ndarray, snr_thresh_db: float, slope: float = 1.35) -> np.ndarray:
+    offset_10pct = np.log(1.0 / BLER_TARGET - 1.0) / slope
+    x = slope * ((snr_db - snr_thresh_db) - offset_10pct)
+    return 1.0 / (1.0 + np.exp(np.clip(-x, -40.0, 40.0)))
+
+def eesm_snr_db_matrix(snr_lin_mat: np.ndarray, beta_lin: float) -> np.ndarray:
+    beta_safe = max(float(beta_lin), 1e-3)
+    clipped = np.clip(snr_lin_mat / beta_safe, -50.0, 50.0)
+    mean_exp = np.mean(np.exp(-clipped), axis=-1)
+    gamma_eff_lin = -beta_safe * np.log(np.maximum(mean_exp, 1e-300))
+    return 10.0 * np.log10(np.maximum(gamma_eff_lin, 1e-12))
+
+def simulate_terrestrial_full(profile_name: str, cfg: dict, n_mc: int = 120):
+    prof = TDL_PROFILES[profile_name]
+    t_u = 1.0 / cfg["delta_f_hz"]
+    eta_cp = t_u / (t_u + cfg["t_cp_s"])
+    fd_max = ((cfg["v_kmh"] / 3.6) * cfg["fc_hz"]) / 3e8
+    tau_norm = cfg["tau_fb_norm"]
+    nu = cfg["nu_backoff"]
+
+    freqs = np.arange(cfg["n_sc"]) * cfg["delta_f_hz"]
+    delays = prof["delays_s"]
+    powers = prof["powers_lin"] / np.sum(prof["powers_lin"])
+
+    gains = np.sqrt(powers)[None, :, None] * (
+        rng.standard_normal((n_mc, len(delays), 1)) + 1j * rng.standard_normal((n_mc, len(delays), 1))
+    ) / np.sqrt(2.0)
+    dop_phase = np.exp(1j * 2 * np.pi * fd_max * delays * 0.05)[None, :, None]
+    steer = np.exp(-1j * 2 * np.pi * delays[None, :, None] * freqs[None, None, :])
+    h_f = np.sum(gains * dop_phase * steer, axis=1)
+    ch_gain_db = 10.0 * np.log10(np.maximum(np.abs(h_f) ** 2, 1e-4))
+
+    snr_sc_db = SNR_DB_GRID[:, None, None] + ch_gain_db[None, :, :]
+    snr_sc_lin = 10.0 ** (snr_sc_db / 10.0)
+
+    beta_map = {}
+    for mcs in MCS_TABLE:
+        mcs_idx, _, _, _, _, _, snr_th, _ = mcs
+        target_bler = bler_curve_db(SNR_DB_GRID, snr_th)
+
+        def loss_fn(b):
+            g_eff = eesm_snr_db_matrix(snr_sc_lin, b)
+            pred = np.mean(bler_curve_db(g_eff, snr_th), axis=1)
+            return float(np.sum((pred - target_bler) ** 2))
+
+        opt = minimize_scalar(loss_fn, bounds=(0.5, 12.0), method="bounded")
+        beta_map[mcs_idx] = float(opt.x)
+
+    beta_ref = beta_map[MCS_TABLE[5][0]]
+    g_eff_mat = eesm_snr_db_matrix(snr_sc_lin, beta_ref)
+
+    snr_th_arr = np.array([m[6] for m in MCS_TABLE])
+    kappa_arr = np.array([m[7] for m in MCS_TABLE])
+    bo_arr = kappa_arr * (max(tau_norm, 0.0) ** nu)
+    thresh_eff_arr = snr_th_arr + bo_arr
+
+    mcs_indices_arr = np.array([m[0] for m in MCS_TABLE])
+    se_bruta_arr = np.array([m[4] for m in MCS_TABLE])
+    qm_arr = np.array([m[2] for m in MCS_TABLE])
+    rate_arr = np.array([m[3] for m in MCS_TABLE])
+
+    cond = g_eff_mat[:, :, None] >= thresh_eff_arr[None, None, :]
+    sel_pos = np.where(np.any(cond, axis=2), cond.shape[2] - 1 - np.argmax(cond[:, :, ::-1], axis=2), 0)
+
+    sel_mcs_idx = mcs_indices_arr[sel_pos]
+    sel_se_bruta = se_bruta_arr[sel_pos]
+    sel_qm = qm_arr[sel_pos]
+    sel_rate = rate_arr[sel_pos]
+    sel_th_base = snr_th_arr[sel_pos]
+    sel_th_eff = thresh_eff_arr[sel_pos]
+
+    bler_mat = bler_curve_db(g_eff_mat, sel_th_base)
+    ber_mat = np.clip(bler_mat / (2.0 * sel_qm + 4.0), 1e-6, 0.5)
+    se_mat = sel_se_bruta * (1.0 - bler_mat) * eta_cp * (1.0 - ALPHA_PILOT)
+    tp_mbps_mat = (se_mat * cfg["bw_hz"]) / 1e6
+
+    bler_q = bler_curve_db(g_eff_mat, MCS_TABLE[2][6])
+    se_q = MCS_TABLE[2][4] * (1.0 - bler_q) * eta_cp * (1.0 - ALPHA_PILOT)
+
+    bler_16 = bler_curve_db(g_eff_mat, MCS_TABLE[5][6])
+    se_16 = MCS_TABLE[5][4] * (1.0 - bler_16) * eta_cp * (1.0 - ALPHA_PILOT)
+
+    # Error de estimación de canal en receptor y obsolescencia de CSI en lazo
+    ch_est_err_db = -10.0 - 0.5 * SNR_DB_GRID
+    csi_staleness_pen_db = np.mean(kappa_arr) * (max(tau_norm, 0.0) ** nu)
+
+    return {
+        "eta_cp": eta_cp,
+        "fd_max_hz": fd_max,
+        "beta_map": beta_map,
+        "ch_gain_db_mean": np.mean(ch_gain_db, axis=0),
+        "freqs_mhz": freqs / 1e6,
+        "ch_est_err_db": ch_est_err_db,
+        "csi_staleness_pen_db": csi_staleness_pen_db,
+        "qm_selected": np.mean(sel_qm, axis=1),
+        "rate_selected": np.mean(sel_rate, axis=1),
+        "snr_eff_db": np.mean(g_eff_mat, axis=1),
+        "thresh_base_db": np.mean(sel_th_base, axis=1),
+        "thresh_eff_db": np.mean(sel_th_eff, axis=1),
+        "bler_amc": np.mean(bler_mat, axis=1),
+        "ber_amc": np.mean(ber_mat, axis=1),
+        "se_amc": np.mean(se_mat, axis=1),
+        "tp_amc_mbps": np.mean(tp_mbps_mat, axis=1),
+        "se_qpsk": np.mean(se_q, axis=1),
+        "tp_qpsk_mbps": np.mean((se_q * cfg["bw_hz"]) / 1e6, axis=1),
+        "se_16qam": np.mean(se_16, axis=1),
+        "tp_16qam_mbps": np.mean((se_16 * cfg["bw_hz"]) / 1e6, axis=1),
+        "mcs_selected": np.mean(sel_mcs_idx, axis=1),
+    }
+
+res_a = simulate_terrestrial_full("TDL-A", TERRESTRIAL_CFG)
+res_c = simulate_terrestrial_full("TDL-C", TERRESTRIAL_CFG)
+
+# ==============================================================================
+# TABLA NUMÉRICA EN CONSOLA PARA RELLENAR TABLA EN WORD
+# ==============================================================================
+print(f"\nCompletado en {time.time() - t0:.2f} s | fD_max={res_a['fd_max_hz']:.2f} Hz | eta_cp={res_a['eta_cp']:.4f}\n")
+print("SNR_nom(dB) | SNR_eff_A(dB) | SNR_eff_C(dB) | MCS_prom_A | BLER_A | BER_A   | SE_neta_A(b/s/Hz) | TP_A(Mbps) | SE_neta_C(b/s/Hz) | TP_C(Mbps)")
+print("-" * 135)
+for i, snr_val in enumerate(SNR_DB_GRID):
+    print(
+        f"{snr_val:+11d} | {res_a['snr_eff_db'][i]:+13.2f} | {res_c['snr_eff_db'][i]:+13.2f} | "
+        f"{res_a['mcs_selected'][i]:10.2f} | {res_a['bler_amc'][i]:6.4f} | {res_a['ber_amc'][i]:7.5f} | "
+        f"{res_a['se_amc'][i]:17.3f} | {res_a['tp_amc_mbps'][i]:10.2f} | "
+        f"{res_c['se_amc'][i]:17.3f} | {res_c['tp_amc_mbps'][i]:10.2f}"
+    )
+
+print("\nFactores beta_m calibrados:")
+for m in MCS_TABLE:
+    idx = m[0]
+    print(f"  MCS {idx:2d} ({m[1]:6s}): beta_TDL-A = {res_a['beta_map'][idx]:.3f} | beta_TDL-C = {res_c['beta_map'][idx]:.3f} | kappa = {m[7]:.1f} dB")
+
+# ==============================================================================
+# 9 GRÁFICAS INDEPENDIENTES BASE DEL ESCENARIO 1
+# ==============================================================================
+
+# Gráfica 1: Tasa de error de bits (BER)
+plt.figure(figsize=(7.5, 4.2))
+plt.semilogy(SNR_DB_GRID, res_a["ber_amc"], "o-", lw=1.8, label="BER AMC (TDL-A)")
+plt.semilogy(SNR_DB_GRID, res_c["ber_amc"], "s--", lw=1.6, label="BER AMC (TDL-C)")
+plt.title("Gráfica 1. Tasa de error de bits (BER) — Escenario 1 (5G NR)")
+plt.xlabel("SNR nominal (dB)")
+plt.ylabel("BER")
+plt.ylim(1e-5, 1e-1)
+plt.grid(True, which="both", alpha=0.35)
+plt.legend()
+plt.tight_layout()
+plt.show()
+
+# Gráfica 2: Throughput útil efectivo
+plt.figure(figsize=(7.5, 4.2))
+plt.plot(SNR_DB_GRID, res_a["tp_amc_mbps"], "o-", lw=2, label="AMC (TDL-A)")
+plt.plot(SNR_DB_GRID, res_c["tp_amc_mbps"], "s-", lw=1.7, label="AMC (TDL-C)")
+plt.plot(SNR_DB_GRID, res_a["tp_16qam_mbps"], "--", label="16-QAM fijo (MCS 14)")
+plt.plot(SNR_DB_GRID, res_a["tp_qpsk_mbps"], ":", label="QPSK fijo (MCS 5)")
+plt.title("Gráfica 2. Throughput útil efectivo — Escenario 1 (5G NR)")
+plt.xlabel("SNR nominal (dB)")
+plt.ylabel("Throughput útil (Mbps)")
+plt.grid(True, alpha=0.35)
+plt.legend()
+plt.tight_layout()
+plt.show()
+
+# Gráfica 3: Eficiencia espectral neta
+plt.figure(figsize=(7.5, 4.2))
+plt.plot(SNR_DB_GRID, res_a["se_amc"], "o-", lw=2, label="AMC (TDL-A)")
+plt.plot(SNR_DB_GRID, res_c["se_amc"], "s-", lw=1.7, label="AMC (TDL-C)")
+plt.plot(SNR_DB_GRID, res_a["se_16qam"], "--", label="16-QAM fijo (MCS 14)")
+plt.plot(SNR_DB_GRID, res_a["se_qpsk"], ":", label="QPSK fijo (MCS 5)")
+plt.title("Gráfica 3. Eficiencia espectral neta — Escenario 1 (5G NR)")
+plt.xlabel("SNR nominal (dB)")
+plt.ylabel("Eficiencia espectral neta (bit/s/Hz)")
+plt.grid(True, alpha=0.35)
+plt.legend()
+plt.tight_layout()
+plt.show()
+
+# Gráfica 4: Tasa de error de bloque (BLER)
+plt.figure(figsize=(7.5, 4.2))
+plt.semilogy(SNR_DB_GRID, res_a["bler_amc"], "o-", lw=2, label="BLER AMC (TDL-A)")
+plt.semilogy(SNR_DB_GRID, res_c["bler_amc"], "s-", lw=1.6, label="BLER AMC (TDL-C)")
+plt.axhline(BLER_TARGET, color="r", linestyle=":", lw=1.5, label="BLER objetivo (10%)")
+plt.title("Gráfica 4. Tasa de error de bloque (BLER) — Escenario 1 (5G NR)")
+plt.xlabel("SNR nominal (dB)")
+plt.ylabel("BLER")
+plt.ylim(1e-4, 1.0)
+plt.grid(True, which="both", alpha=0.35)
+plt.legend()
+plt.tight_layout()
+plt.show()
+
+# Gráfica 5: Relación señal-ruido (SNR)
+plt.figure(figsize=(7.5, 4.2))
+plt.plot(SNR_DB_GRID, SNR_DB_GRID, "o-", lw=2, color="tab:purple", label="SNR nominal de referencia (dB)")
+plt.title("Gráfica 5. Barrido de Relación señal-ruido (SNR) — Escenario 1 (5G NR)")
+plt.xlabel("SNR nominal (dB)")
+plt.ylabel("SNR (dB)")
+plt.grid(True, alpha=0.35)
+plt.legend()
+plt.tight_layout()
+plt.show()
+
+# Gráfica 6: Evaluación frente a distancia (referencia enlace)
+plt.figure(figsize=(7.5, 4.2))
+d_ref_km = np.linspace(0.2, 5.0, 25)
+snr_ref_ter = 25.0 - 20.0 * np.log10(d_ref_km)
+plt.plot(d_ref_km, snr_ref_ter, "--", color="tab:gray", label="Tendencia referencia enlace")
+plt.title("Gráfica 6. Evaluación frente a distancia — Referencia enlace")
+plt.xlabel("Distancia de referencia (km)")
+plt.ylabel("SNR de referencia (dB)")
+plt.grid(True, alpha=0.35)
+plt.legend()
+plt.tight_layout()
+plt.show()
+
+# Gráfica 7: Criterio de conmutación AMC mediante SNR efectiva (EESM)
+plt.figure(figsize=(7.5, 4.2))
+plt.plot(SNR_DB_GRID, res_a["snr_eff_db"], "o-", lw=2, label="SNR efectiva EESM (TDL-A)")
+plt.plot(SNR_DB_GRID, res_c["snr_eff_db"], "s-", lw=1.7, label="SNR efectiva EESM (TDL-C)")
+plt.plot(SNR_DB_GRID, SNR_DB_GRID, "--", color="gray", label="Referencia 1:1")
+plt.title("Gráfica 7. Criterio de conmutación mediante SNR efectiva (EESM)")
+plt.xlabel("SNR nominal (dB)")
+plt.ylabel("SNR efectiva (dB)")
+plt.grid(True, alpha=0.35)
+plt.legend()
+plt.tight_layout()
+plt.show()
+
+# Gráfica 8: Calibración de beta_m y regla de conmutación MCS
+plt.figure(figsize=(7.5, 4.2))
+mcs_labels = [str(m[0]) for m in MCS_TABLE]
+beta_a_vals = [res_a["beta_map"][m[0]] for m in MCS_TABLE]
+beta_c_vals = [res_c["beta_map"][m[0]] for m in MCS_TABLE]
+x_idx = np.arange(len(mcs_labels))
+w_bar = 0.36
+plt.bar(x_idx - w_bar/2, beta_a_vals, width=w_bar, color="tab:blue", label="beta_m calibrado (TDL-A)")
+plt.bar(x_idx + w_bar/2, beta_c_vals, width=w_bar, color="tab:orange", label="beta_m calibrado (TDL-C)")
+plt.xticks(x_idx, mcs_labels)
+plt.title("Gráfica 8. Calibración de beta_m por índice MCS — Escenario 1")
+plt.xlabel("Índice MCS")
+plt.ylabel("Factor beta_m (lineal)")
+plt.grid(True, axis="y", alpha=0.35)
+plt.legend()
+plt.tight_layout()
+plt.show()
+
+# Gráfica 9: Regla de margen (back-off)
+plt.figure(figsize=(7.5, 4.2))
+tau_grid = np.linspace(0.0, 1.0, 50)
+nu_val = TERRESTRIAL_CFG["nu_backoff"]
+for mcs_idx, mod_name, _, _, _, _, _, kappa_db in [MCS_TABLE[0], MCS_TABLE[3], MCS_TABLE[5], MCS_TABLE[8]]:
+    plt.plot(tau_grid, kappa_db * (tau_grid ** nu_val), lw=1.8, label=f"MCS {mcs_idx} ({mod_name})")
+plt.axvline(TERRESTRIAL_CFG["tau_fb_norm"], color="r", linestyle="--", label="Escenario 1 (tau_fb/Tc = 0.05)")
+plt.title("Gráfica 9. Regla de margen (back-off) frente a antigüedad de CSI")
+plt.xlabel("Retardo normalizado tau_fb / Tc")
+plt.ylabel("Margen back-off (dB)")
+plt.grid(True, alpha=0.35)
+plt.legend()
+plt.tight_layout()
+plt.show()
+
+# ==============================================================================
+# GRÁFICAS INDEPENDIENTES DE LA INFORMACIÓN DENTRO DE CADA CUADRO (5G NR)
+# ==============================================================================
+
+# Gráfica 10 (Cuadro Transmisor: Codificación LDPC + Modulación OFDM -> bits/orden modulación)
+plt.figure(figsize=(7.5, 4.2))
+plt.plot(SNR_DB_GRID, res_a["qm_selected"], "o-", lw=1.8, label="Bits por símbolo Q_m (TDL-A)")
+plt.plot(SNR_DB_GRID, res_a["rate_selected"] * 6.0, "s--", lw=1.6, label="Tasa de código LDPC escalada (TDL-A)")
+plt.title("Gráfica 10. Transmisor: modulación OFDM (Q_m) y codificación LDPC")
+plt.xlabel("SNR nominal (dB)")
+plt.ylabel("Magnitud")
+plt.grid(True, alpha=0.35)
+plt.legend()
+plt.tight_layout()
+plt.show()
+
+# Gráfica 11 (Cuadro Selector AMC: elección de MCS m según CSI realimentada)
+plt.figure(figsize=(7.5, 4.2))
+plt.step(SNR_DB_GRID, res_a["mcs_selected"], where="mid", lw=2, label="Índice MCS seleccionado (TDL-A)")
+plt.step(SNR_DB_GRID, res_c["mcs_selected"], where="mid", lw=1.7, linestyle="--", label="Índice MCS seleccionado (TDL-C)")
+plt.title("Gráfica 11. Selector AMC: índice MCS elegido según CSI realimentada")
+plt.xlabel("SNR nominal (dB)")
+plt.ylabel("Índice MCS m")
+plt.grid(True, alpha=0.35)
+plt.legend()
+plt.tight_layout()
+plt.show()
+
+# Gráfica 12 (Cuadro Canal Terrestre 5G NR: desvanecimiento selectivo en frecuencia)
+plt.figure(figsize=(7.5, 4.2))
+plt.plot(res_a["freqs_mhz"], res_a["ch_gain_db_mean"], lw=1.4, label="Ganancia selectiva TDL-A (dB)")
+plt.plot(res_c["freqs_mhz"], res_c["ch_gain_db_mean"], lw=1.2, alpha=0.85, label="Ganancia selectiva TDL-C (dB)")
+plt.title("Gráfica 12. Canal terrestre 5G NR: desvanecimiento selectivo en frecuencia")
+plt.xlabel("Frecuencia de subportadora (MHz)")
+plt.ylabel("Ganancia de canal promedio (dB)")
+plt.grid(True, alpha=0.35)
+plt.legend()
+plt.tight_layout()
+plt.show()
+
+# Gráfica 13 (Cuadro Canal Terrestre 5G NR: ruido térmico uniforme AWGN)
+plt.figure(figsize=(7.5, 4.2))
+awgn_noise_db = -174.0 + 10.0 * np.log10(TERRESTRIAL_CFG["delta_f_hz"]) + np.zeros_like(SNR_DB_GRID, dtype=float)
+plt.plot(SNR_DB_GRID, awgn_noise_db, "o-", lw=1.8, color="tab:brown", label="Ruido térmico AWGN por subportadora (dBm)")
+plt.title("Gráfica 13. Canal terrestre 5G NR: ruido térmico AWGN")
+plt.xlabel("SNR nominal (dB)")
+plt.ylabel("Potencia de ruido térmico (dBm)")
+plt.grid(True, alpha=0.35)
+plt.legend()
+plt.tight_layout()
+plt.show()
+
+# Gráfica 14 (Cuadro Receptor: estimación de canal y cálculo SNR / EESM)
+plt.figure(figsize=(7.5, 4.2))
+plt.plot(SNR_DB_GRID, res_a["ch_est_err_db"], "o-", lw=1.8, label="Error de estimación de canal (dB)")
+plt.plot(SNR_DB_GRID, res_a["snr_eff_db"] - SNR_DB_GRID, "s--", lw=1.6, label="Diferencia SNR_eff - SNR_nom (dB)")
+plt.title("Gráfica 14. Receptor: estimación de canal y cálculo SNR / EESM")
+plt.xlabel("SNR nominal (dB)")
+plt.ylabel("Nivel / diferencia (dB)")
+plt.grid(True, alpha=0.35)
+plt.legend()
+plt.tight_layout()
+plt.show()
+
+# Gráfica 15 (Cuadro Lazo de Realimentación AMC: retardo tau_fb reducido y stale CSI)
+plt.figure(figsize=(7.5, 4.2))
+tau_slots_grid = np.linspace(0.0, 0.25, 40)
+stale_impact_db = 2.1 * (tau_slots_grid ** TERRESTRIAL_CFG["nu_backoff"])
+plt.plot(tau_slots_grid, stale_impact_db, "o-", lw=1.8, color="darkred", label="Impacto stale CSI vs. retardo normalizado")
+plt.axvline(TERRESTRIAL_CFG["tau_fb_norm"], color="blue", linestyle="--", label="Retardo reducido 5G NR (0.05)")
+plt.title("Gráfica 15. Lazo de realimentación 5G NR: retardo reducido y stale CSI")
+plt.xlabel("Retardo normalizado tau_fb / Tc")
+plt.ylabel("Impacto de stale CSI (dB)")
+plt.grid(True, alpha=0.35)
+plt.legend()
+plt.tight_layout()
+plt.show()
